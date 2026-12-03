@@ -21,8 +21,10 @@ You need:
 Get this folder and keep it somewhere permanent:
 
 ```bash
-git clone https://github.com/allbutgold/anno117-crossover-mac.git ~/anno117-crossover-mac
+gh repo clone allbutgold/anno117-crossover-mac ~/anno117-crossover-mac
 ```
+
+That uses the GitHub CLI's login, which a private repository needs. With a git login set up, `git clone https://github.com/allbutgold/anno117-crossover-mac.git ~/anno117-crossover-mac` works too.
 
 Then, in Finder:
 
