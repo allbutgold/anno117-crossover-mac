@@ -7,7 +7,16 @@
  *   IDXGIFactory2::CreateSwapChainForComposition  ->  CreateSwapChainForHwnd
  * D3DMetal does not support composition swapchains; the game uses them only.
  *
- * Log: C:\windows\temp\ags_shim_own.log
+ * It also keeps the mouse pointer inside the game window while the game has focus, and
+ * clicks OK on the game's "Outdated graphics driver!" warning.
+ *
+ * Environment switches (set in the bottle's cxbottle.conf [EnvironmentVariables]):
+ *   ANNO_SHIM_DEBUG=1   also log Present/ResizeBuffers calls (adds a hook on every frame)
+ *   ANNO_SHIM_NOCLIP=1  don't confine the mouse pointer
+ *   ANNO_SHIM_KEEPDIALOG=1  leave the driver warning for the user to click
+ *   ANNO_SHIM_HDR=1     give the game window to the HDR swapchain instead of the SDR one
+ *
+ * Log: C:\windows\temp\ags_shim_own.log (reset when it grows past 1 MB)
  */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
@@ -16,8 +25,19 @@
 #include <stdarg.h>
 #include <dxgi1_2.h>
 
+static BOOL env_on(const char *name) { const char *v = getenv(name); return v && *v == '1'; }
+
 /* ---------- logging ---------- */
+#define LOG_PATH "C:\\windows\\temp\\ags_shim_own.log"
 static CRITICAL_SECTION g_logcs;
+
+static void log_rotate(void)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (GetFileAttributesExA(LOG_PATH, GetFileExInfoStandard, &a) && (a.nFileSizeHigh || a.nFileSizeLow > 1024 * 1024))
+        DeleteFileA(LOG_PATH);
+}
+
 static void slog(const char *fmt, ...)
 {
     char buf[1024];
@@ -32,7 +52,7 @@ static void slog(const char *fmt, ...)
     if (n > (int)sizeof buf - 3) n = sizeof buf - 3;
     buf[n++] = '\r'; buf[n++] = '\n';
     EnterCriticalSection(&g_logcs);
-    HANDLE h = CreateFileA("C:\\windows\\temp\\ags_shim_own.log", FILE_APPEND_DATA,
+    HANDLE h = CreateFileA(LOG_PATH, FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
     if (h != INVALID_HANDLE_VALUE) {
         DWORD w;
@@ -110,9 +130,8 @@ static HRESULT STDMETHODCALLTYPE hk_CreateSwapChainForComposition(IDXGIFactory2 
     DXGI_SWAP_CHAIN_DESC1 d;
     HRESULT hr;
     HWND hwnd = find_game_window();
-    const char *want_hdr = getenv("ANNO_SHIM_HDR");
-    BOOL want_this = want_hdr && *want_hdr == '1' ? !is_sdr_format(desc ? desc->Format : 0)
-                                                  : is_sdr_format(desc ? desc->Format : 0);
+    BOOL want_this = env_on("ANNO_SHIM_HDR") ? !is_sdr_format(desc ? desc->Format : 0)
+                                             : is_sdr_format(desc ? desc->Format : 0);
     if (hwnd && desc && !(want_this && !g_window_owner_hwnd)) {
         HWND dummy = make_dummy_window();
         slog("  (format %d not chosen for game window -> dummy hwnd %p)", desc->Format, (void *)dummy);
@@ -143,11 +162,11 @@ static HRESULT STDMETHODCALLTYPE hk_CreateSwapChainForComposition(IDXGIFactory2 
         hr = g_orig_cscfc(This, dev, desc, restrict_out, out);
         slog("  original CreateSwapChainForComposition -> 0x%08lx", hr);
     }
-    if (SUCCEEDED(hr) && out && *out) patch_swapchain(*out, d.Format, hwnd);
+    if (SUCCEEDED(hr) && out && *out && env_on("ANNO_SHIM_DEBUG")) patch_swapchain(*out, d.Format, hwnd);
     return hr;
 }
 
-/* ---------- swapchain diagnostics (Present / ResizeBuffers) ---------- */
+/* ---------- swapchain diagnostics (Present / ResizeBuffers), only with ANNO_SHIM_DEBUG=1 ---------- */
 #define SC_SLOT_PRESENT 8
 #define SC_SLOT_RESIZE  13
 #define SC_SLOT_PRESENT1 22
@@ -365,18 +384,41 @@ static void install_hook(void)
     hook_eat(dxgi);
 }
 
-/* ---------- keep the mouse pointer inside the game window while it has focus ----------
- * The game runs as a borderless window below the MacBook notch; without this, moving the
- * pointer to the top edge leaves the window and reveals the macOS menu bar. */
-static DWORD WINAPI cursor_clip_thread(LPVOID unused)
+/* ---------- background thread: driver warning + mouse confinement ---------- */
+
+/* D3DMetal reports an NVIDIA driver the game considers outdated, so the game shows a modal
+ * "Outdated graphics driver!" dialog before its first frame and waits for OK. Click it for the user. */
+static BOOL dismiss_driver_warning(void)
 {
-    BOOL clipped = FALSE;
+    HWND dlg = FindWindowA(NULL, "Outdated graphics driver!");
+    DWORD pid = 0;
+    if (!dlg) return FALSE;
+    GetWindowThreadProcessId(dlg, &pid);
+    if (pid != GetCurrentProcessId()) return FALSE;
+    PostMessageA(dlg, WM_USER + 102 /* TDM_CLICK_BUTTON */, IDOK, 0);   /* task dialog */
+    PostMessageA(dlg, WM_COMMAND, IDOK, 0);                             /* classic dialog */
+    slog("dismissed the 'Outdated graphics driver' dialog");
+    return TRUE;
+}
+
+/* The game runs as a borderless window below the MacBook notch; without confinement, moving the
+ * pointer to the top edge leaves the window and reveals the macOS menu bar. */
+static DWORD WINAPI helper_thread(LPVOID unused)
+{
+    BOOL clipped = FALSE, clip = !env_on("ANNO_SHIM_NOCLIP");
+    BOOL watch_dialog = !env_on("ANNO_SHIM_KEEPDIALOG");
     RECT last = {0};
     (void)unused;
+    if (!clip) slog("cursor clipping disabled by ANNO_SHIM_NOCLIP");
     for (;;) {
-        HWND hwnd = g_window_owner_hwnd ? g_window_owner_hwnd : NULL;
-        HWND fg = GetForegroundWindow();
-        if (hwnd && fg == hwnd && !IsIconic(hwnd)) {
+        HWND hwnd = g_window_owner_hwnd;
+        /* the dialog appears before the game creates its swapchain, so stop looking once it has */
+        if (watch_dialog) {
+            if (hwnd) watch_dialog = FALSE;
+            else if (dismiss_driver_warning()) watch_dialog = FALSE;
+        }
+        if (!clip) { if (!watch_dialog) break; Sleep(250); continue; }
+        if (hwnd && GetForegroundWindow() == hwnd && !IsIconic(hwnd)) {
             RECT r; POINT tl = {0, 0}, br;
             if (GetClientRect(hwnd, &r) && r.right > 0 && r.bottom > 0) {
                 br.x = r.right; br.y = r.bottom;
@@ -399,12 +441,9 @@ static DWORD WINAPI cursor_clip_thread(LPVOID unused)
     return 0;
 }
 
-static void start_cursor_clip(void)
+static void start_helper_thread(void)
 {
-    const char *off = getenv("ANNO_SHIM_NOCLIP");
-    HANDLE t;
-    if (off && *off == '1') { slog("cursor clipping disabled by ANNO_SHIM_NOCLIP"); return; }
-    t = CreateThread(NULL, 0, cursor_clip_thread, NULL, 0, NULL);
+    HANDLE t = CreateThread(NULL, 0, helper_thread, NULL, 0, NULL);
     if (t) CloseHandle(t);
 }
 
@@ -414,7 +453,7 @@ __declspec(dllexport) int __cdecl agsInitialize(int ver, const void *cfg, void *
     PFN_agsInitialize p = (PFN_agsInitialize)orig_proc("agsInitialize");
     int rc = p ? p(ver, cfg, ctx, gpuinfo) : -1;
     slog("agsInitialize(ver=0x%x) -> %d", ver, rc);
-    start_cursor_clip();   /* only the real game process calls agsInitialize */
+    start_helper_thread();   /* only the real game process calls agsInitialize */
     return rc;
 }
 
@@ -425,6 +464,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(inst);
         InitializeCriticalSection(&g_logcs);
         InitializeCriticalSection(&g_vtcs);
+        log_rotate();
         slog("---- ags proxy loaded (pid %lu) ----", GetCurrentProcessId());
         /* Before any game code runs: the exe's imports are resolved but its entry point hasn't run. */
         install_hook();
