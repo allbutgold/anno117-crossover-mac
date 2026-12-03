@@ -1,14 +1,16 @@
 /*
  * amd_ags_x64.dll proxy for Anno 117 under CrossOver/D3DMetal.
  *
- * All AGS exports are forwarded to amd_ags_orig.dll (see ags_proxy.def),
- * except agsInitialize, which we wrap so we can install one DXGI hook
- * outside the loader lock:
+ * All AGS exports are forwarded to amd_ags_orig.dll (see ags_proxy.def), except
+ * agsInitialize, which is wrapped to start the helper thread.
+ *
+ * When the DLL loads (before the game's own code runs) it hooks the DXGI factory functions so
+ * that every factory redirects
  *   IDXGIFactory2::CreateSwapChainForComposition  ->  CreateSwapChainForHwnd
  * D3DMetal does not support composition swapchains; the game uses them only.
  *
- * It also keeps the mouse pointer inside the game window while the game has focus, and
- * clicks OK on the game's "Outdated graphics driver!" warning.
+ * The helper thread keeps the mouse pointer inside the game window while the game has focus,
+ * and clicks OK on the game's "Outdated graphics driver!" warning.
  *
  * Environment switches (set in the bottle's cxbottle.conf [EnvironmentVariables]):
  *   ANNO_SHIM_DEBUG=1   also log Present/ResizeBuffers calls (adds a hook on every frame)
@@ -23,6 +25,8 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <string.h>
+#include <wchar.h>
 #include <dxgi1_2.h>
 
 static BOOL env_on(const char *name) { const char *v = getenv(name); return v && *v == '1'; }
@@ -43,13 +47,14 @@ static void slog(const char *fmt, ...)
     char buf[1024];
     va_list ap;
     SYSTEMTIME t;
-    int n;
+    int n, m;
     GetLocalTime(&t);
     n = snprintf(buf, sizeof buf, "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
     va_start(ap, fmt);
-    n += vsnprintf(buf + n, sizeof buf - n, fmt, ap);
+    m = vsnprintf(buf + n, sizeof buf - n, fmt, ap);
     va_end(ap);
-    if (n > (int)sizeof buf - 3) n = sizeof buf - 3;
+    if (m > 0) n += m;                                  /* m < 0: formatting error, log the timestamp only */
+    if (n > (int)sizeof buf - 3) n = sizeof buf - 3;    /* truncated: keep room for CRLF */
     buf[n++] = '\r'; buf[n++] = '\n';
     EnterCriticalSection(&g_logcs);
     HANDLE h = CreateFileA(LOG_PATH, FILE_APPEND_DATA,
@@ -64,11 +69,24 @@ static void slog(const char *fmt, ...)
 
 /* ---------- original AGS ---------- */
 typedef int (__cdecl *PFN_agsInitialize)(int, const void *, void **, void *);
-static HMODULE g_orig;
+static HMODULE g_orig, g_self;
+
+/* Load the original AGS from this DLL's own folder by full path, never via the DLL search order. */
+static HMODULE load_original(void)
+{
+    WCHAR path[MAX_PATH];
+    static const WCHAR name[] = L"amd_ags_orig.dll";
+    DWORD n = GetModuleFileNameW(g_self, path, MAX_PATH);
+    WCHAR *slash;
+    if (!n || n >= MAX_PATH || !(slash = wcsrchr(path, L'\\'))) return NULL;
+    if ((size_t)(slash + 1 - path) + sizeof name / sizeof name[0] > MAX_PATH) return NULL;
+    memcpy(slash + 1, name, sizeof name);
+    return LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
 
 static FARPROC orig_proc(const char *name)
 {
-    if (!g_orig) g_orig = LoadLibraryA("amd_ags_orig.dll");
+    if (!g_orig) g_orig = load_original();
     if (!g_orig) { slog("ERROR: cannot load amd_ags_orig.dll (%lu)", GetLastError()); return NULL; }
     return GetProcAddress(g_orig, name);
 }
@@ -107,10 +125,11 @@ static volatile LONG g_hooked;
 
 static void patch_swapchain(IDXGISwapChain1 *sc, int fmt, HWND hwnd);
 static void **make_vt_copy(void **src);
+static void vt_seal(void **copy);
 static CRITICAL_SECTION g_vtcs;
 
 /* Only one swapchain may own the game window; extra ones (HDR probes) get hidden windows. */
-static HWND g_window_owner_hwnd;
+static volatile HWND g_window_owner_hwnd;   /* read by the helper thread */
 static BOOL is_sdr_format(int fmt) { return fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
                                             fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; }
 static HWND make_dummy_window(void)
@@ -216,6 +235,7 @@ static void patch_swapchain(IDXGISwapChain1 *sc, int fmt, HWND hwnd)
             g_sc_copy_vt[SC_SLOT_PRESENT] = (void *)hk_Present;
             g_sc_copy_vt[SC_SLOT_RESIZE] = (void *)hk_Resize;
             g_sc_copy_vt[SC_SLOT_PRESENT1] = (void *)hk_Present1;
+            vt_seal(g_sc_copy_vt);
         }
     }
     if (g_sc_copy_vt && vt == g_sc_src_vt) *(void ***)sc = g_sc_copy_vt;
@@ -247,6 +267,14 @@ static void **make_vt_copy(void **src)
     return blk + VT_PRE;
 }
 
+/* Make a patched vtable copy read-only, so nothing can change it by accident later. */
+static void vt_seal(void **copy)
+{
+    DWORD old;
+    if (!VirtualProtect(copy - VT_PRE, (VT_PRE + VT_LEN) * sizeof(void *), PAGE_READONLY, &old))
+        slog("WARN: could not make vtable copy %p read-only (%lu)", (void *)copy, GetLastError());
+}
+
 static void patch_factory(IUnknown *unk, const char *who)
 {
     IDXGIFactory2 *f = NULL;
@@ -265,6 +293,7 @@ static void patch_factory(IUnknown *unk, const char *who)
         if (!g_orig_cscfc) g_orig_cscfc = (PFN_CSCFC)vt[SLOT_CSCFC];
         else if ((void *)g_orig_cscfc != vt[SLOT_CSCFC]) slog("WARN: different CSCFC impl %p", vt[SLOT_CSCFC]);
         copy[SLOT_CSCFC] = (void *)hk_CreateSwapChainForComposition;
+        vt_seal(copy);
         g_vts[g_nvts].src = vt; g_vts[g_nvts].copy = copy; g_nvts++;
         slog("%s: new vtable %p copied -> %p", who, (void *)vt, (void *)copy);
     }
@@ -320,7 +349,9 @@ static void hook_iat(HMODULE mod, const char *modname)
     }
 }
 
-/* Patch dxgi.dll's export table so later GetProcAddress callers (e.g. Streamline) get ours too */
+/* Patch dxgi.dll's export table so later GetProcAddress callers (e.g. Streamline) get ours too.
+ * Export entries are 32-bit offsets from dxgi.dll's base, so each one points at a small jump
+ * stub that must sit within 2 GB above dxgi.dll. */
 static void *alloc_near(BYTE *base, SIZE_T size)
 {
     MEMORY_BASIC_INFORMATION mbi;
@@ -329,7 +360,7 @@ static void *alloc_near(BYTE *base, SIZE_T size)
         if (!VirtualQuery(p, &mbi, sizeof mbi)) break;
         if (mbi.State == MEM_FREE) {
             BYTE *a = (BYTE *)(((ULONG_PTR)mbi.BaseAddress + 0xffff) & ~(ULONG_PTR)0xffff);
-            void *r = VirtualAlloc(a, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            void *r = VirtualAlloc(a, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (r) return r;
         }
         p = (BYTE *)mbi.BaseAddress + mbi.RegionSize;
@@ -344,30 +375,43 @@ static void hook_eat(HMODULE dxgi)
     IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     IMAGE_EXPORT_DIRECTORY *ex;
     DWORD *names, *funcs; WORD *ords;
-    BYTE *tramp;
-    DWORD i;
+    struct { DWORD *slot; DWORD rva; const char *name; } todo[3];
+    int ntodo = 0, k;
+    BYTE *page, *tramp;
+    DWORD i, old;
     if (!dd->VirtualAddress) return;
     ex = (IMAGE_EXPORT_DIRECTORY *)(base + dd->VirtualAddress);
     names = (DWORD *)(base + ex->AddressOfNames);
     funcs = (DWORD *)(base + ex->AddressOfFunctions);
     ords  = (WORD *)(base + ex->AddressOfNameOrdinals);
-    tramp = alloc_near(base, 4096);
-    if (!tramp) { slog("EAT: no trampoline memory near dxgi"); return; }
-    for (i = 0; i < ex->NumberOfNames; i++) {
+    page = tramp = alloc_near(base, 4096);
+    if (!page) { slog("EAT: no trampoline memory near dxgi"); return; }
+
+    /* 1. write the jump stubs while the page is writable: mov rax, imm64 ; jmp rax */
+    for (i = 0; i < ex->NumberOfNames && ntodo < 3; i++) {
         const char *n = (const char *)(base + names[i]);
         void *target = NULL;
         if (!strcmp(n, "CreateDXGIFactory")) target = (void *)my_CF;
         else if (!strcmp(n, "CreateDXGIFactory1")) target = (void *)my_CF1;
         else if (!strcmp(n, "CreateDXGIFactory2")) target = (void *)my_CF2;
         if (!target) continue;
-        /* mov rax, imm64 ; jmp rax */
         tramp[0] = 0x48; tramp[1] = 0xB8; memcpy(tramp + 2, &target, 8); tramp[10] = 0xFF; tramp[11] = 0xE0;
-        {
-            DWORD rva = (DWORD)(tramp - base);
-            slog("EAT %s -> %s", n, write_ptr(&funcs[ords[i]], &rva, sizeof rva) ? "ok" : "FAILED");
-        }
+        todo[ntodo].slot = &funcs[ords[i]];
+        todo[ntodo].rva = (DWORD)(tramp - base);
+        todo[ntodo].name = n;
+        ntodo++;
         tramp += 16;
     }
+    /* 2. switch the page from writable to execute+read before anything can jump into it */
+    if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
+        slog("EAT: cannot make trampolines executable (%lu)", GetLastError());
+        VirtualFree(page, 0, MEM_RELEASE);
+        return;
+    }
+    FlushInstructionCache(GetCurrentProcess(), page, 4096);
+    /* 3. only now point the export entries at the stubs */
+    for (k = 0; k < ntodo; k++)
+        slog("EAT %s -> %s", todo[k].name, write_ptr(todo[k].slot, &todo[k].rva, sizeof todo[k].rva) ? "ok" : "FAILED");
 }
 
 static void install_hook(void)
@@ -424,7 +468,10 @@ static DWORD WINAPI helper_thread(LPVOID unused)
                 br.x = r.right; br.y = r.bottom;
                 ClientToScreen(hwnd, &tl); ClientToScreen(hwnd, &br);
                 r.left = tl.x; r.top = tl.y; r.right = br.x; r.bottom = br.y;
-                ClipCursor(&r);   /* re-applied regularly: Wine/the game may reset it */
+                RECT cur;
+                /* re-checked regularly because Wine or the game may reset it; ClipCursor is only
+                 * called when the area differs, which saves repeated calls into Wine and its Mac driver */
+                if (!GetClipCursor(&cur) || memcmp(&cur, &r, sizeof r)) ClipCursor(&r);
                 if (!clipped || memcmp(&r, &last, sizeof r)) {
                     slog("cursor clipped to %ld,%ld-%ld,%ld", r.left, r.top, r.right, r.bottom);
                     last = r;
@@ -461,6 +508,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        g_self = inst;
         DisableThreadLibraryCalls(inst);
         InitializeCriticalSection(&g_logcs);
         InitializeCriticalSection(&g_vtcs);
